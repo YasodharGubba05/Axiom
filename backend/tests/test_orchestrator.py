@@ -36,6 +36,13 @@ def test_acme_workflow_with_plan_and_action_approval(tmp_path):
     assert [s.tool_name for s in run.steps] == ["crm_lookup", "doc_search", "task_creator"]
     assert run.steps[2].requires_approval is True
 
+    request_event = next(event for event in orch.db.list_events(run.id) if event.event_type == "llm_request")
+    assert request_event.payload["provider"] == "Local deterministic"
+    assert request_event.payload["model"] == "agentops-local-deterministic-v1"
+    assert request_event.payload["status"] == "success"
+    assert request_event.payload["latency_ms"] > 0
+    assert request_event.payload["fallback_used"] is False
+
     paused = orch.decide_plan(run.id, PlanDecisionRequest(approved=True), run_async=False)
     assert paused.status == "awaiting_action_approval"
     assert paused.steps[0].status == "completed"
@@ -109,3 +116,38 @@ def test_rejected_mutating_action_never_reports_success(tmp_path):
     assert orch.db.list_created_tasks(run_id=run.id) == []
     assert after_reject.final_result is not None
     assert len(after_reject.final_result.failed_actions) == 1
+
+
+def test_temporary_primary_llm_error_uses_secondary_provider(tmp_path, monkeypatch):
+    settings = Settings(
+        openai_api_key="primary-key",
+        openai_base_url="https://api.openai.com/v1",
+        llm_model="primary-model",
+        force_local=False,
+        database_path=str(tmp_path / "fallback_test.db"),
+        max_tool_retries=2,
+        retry_backoff_seconds=0.01,
+        secondary_llm_provider="Backup",
+        secondary_llm_api_key="secondary-key",
+        secondary_llm_base_url="https://backup.example/v1",
+        secondary_llm_model="backup-model",
+    )
+    llm = AgentLLMClient(settings, ToolRegistry())
+
+    def fake_plan(task, client=None, model=None):
+        if client is None:
+            raise TimeoutError("primary timed out")
+        assert client is llm._secondary_client
+        assert model == "backup-model"
+        return llm._plan_locally(task)
+
+    monkeypatch.setattr(llm, "_plan_with_openai", fake_plan)
+    observed: list[dict] = []
+    plan = llm.create_plan("Find customer Acme Corp.", on_request=observed.append)
+
+    assert plan.steps
+    assert observed[0]["provider"] == "Backup"
+    assert observed[0]["model"] == "backup-model"
+    assert observed[0]["status"] == "success"
+    assert observed[0]["fallback_used"] is True
+    assert [attempt["status"] for attempt in observed[0]["attempts"]] == ["error", "success"]

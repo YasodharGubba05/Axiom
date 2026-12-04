@@ -52,6 +52,8 @@ The goal is simple:
 - **Human-in-the-Loop Approval** — Review execution plans and approve sensitive actions before they proceed.
 - **Execution Timeline** — Track individual workflow steps through pending, running, completed, and failed states.
 - **Tool-Level Observability** — Inspect tool inputs, outputs, execution status, and errors.
+- **LLM Request Observability** — Inspect the provider, model, status, latency, and secondary-fallback usage for each LLM request.
+- **Provider Fallback** — Retry a request with a configured secondary provider after a temporary primary-provider error or timeout.
 - **Failure Handling & Retries** — Recover from failed tool calls with controlled retry logic.
 - **Grounded Results** — Generate final responses using actual execution results instead of assuming actions succeeded.
 - **Run History** — Persist workflow executions and inspect previous runs.
@@ -82,9 +84,9 @@ Axiom follows a modular architecture separating the user interface, workflow orc
 
 - **Frontend:** React, Vite, TypeScript, Tailwind CSS
 - **Backend:** Python, FastAPI
-- **AI Layer:** LLM-based structured workflow planning and tool calling (with built-in local deterministic fallback mode when `OPENAI_API_KEY` is not configured)
+- **AI Layer:** LLM-based structured workflow planning and tool calling, secondary-provider fallback for temporary errors, and built-in local deterministic mode when `OPENAI_API_KEY` is not configured
 - **Tool Execution:** Modular tool registry with mock CRM (`crm_lookup`), document search (`doc_search`), and task creation (`task_creator`) tools
-- **Persistence:** SQLite for workflow runs, step attempts, execution events, and created tasks
+- **Persistence:** SQLite for workflow runs, step attempts, LLM request telemetry, execution events, and created tasks
 - **Validation:** Pydantic for structured requests, plans, tool arguments, and execution results
 
 ```text
@@ -120,7 +122,9 @@ Axiom follows a modular architecture separating the user interface, workflow orc
 ```bash
 cp .env.example .env
 ```
-Leave `OPENAI_API_KEY` empty to run immediately in the built-in local deterministic mode, or provide an OpenAI-compatible API key for live LLM structured planning and tool calling.
+Leave `OPENAI_API_KEY` empty to run immediately in the built-in local deterministic mode, or provide an OpenAI-compatible API key for live LLM structured planning and tool calling. Optionally configure `SECONDARY_LLM_API_KEY`, `SECONDARY_LLM_BASE_URL`, and `SECONDARY_LLM_MODEL` in `.env`; `SECONDARY_LLM_PROVIDER` sets the display name and `LLM_TIMEOUT_SECONDS` sets the request timeout.
+
+When the primary provider times out or returns a temporary connection, rate-limit, or server error, Axiom attempts the configured secondary provider. Other provider errors continue to use the built-in local deterministic fallback. Each request's provider, model, status, latency, and secondary-fallback usage is recorded in its execution trace.
 
 ### 2. Run Backend (FastAPI)
 ```bash

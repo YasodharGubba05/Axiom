@@ -118,6 +118,67 @@ export function ExecutionTraceModal({ runId, onClose }: ExecutionTraceModalProps
             </div>
           ) : trace && tab === 'events' ? (
             <div className="space-y-6">
+              {/* LLM Request Telemetry */}
+              <div>
+                <h4 className="mb-2.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  LLM Request Observability
+                </h4>
+                {trace.events.filter((event) => event.event_type === 'llm_request').length > 0 ? (
+                  <div className="space-y-2">
+                    {trace.events
+                      .filter((event) => event.event_type === 'llm_request')
+                      .map((event) => (
+                        <div
+                          key={event.id}
+                          className="grid gap-2 rounded-lg border border-slate-800 bg-[#090b10] px-3 py-2.5 text-[11px] sm:grid-cols-5"
+                        >
+                          <div>
+                            <span className="block text-slate-500">Provider</span>
+                            <span className="font-medium text-slate-200">
+                              {String(event.payload.provider ?? 'Unknown')}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="block text-slate-500">Model</span>
+                            <span className="font-mono text-slate-300">
+                              {String(event.payload.model ?? 'Unknown')}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="block text-slate-500">Request status</span>
+                            <span className="text-slate-200">
+                              {String(event.payload.status ?? 'Unknown')}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="block text-slate-500">Latency</span>
+                            <span className="font-mono text-slate-300">
+                              {String(event.payload.latency_ms ?? '—')}ms
+                            </span>
+                          </div>
+                          <div>
+                            <span className="block text-slate-500">Secondary fallback</span>
+                            <span
+                              className={
+                                event.payload.fallback_used === true
+                                  ? 'text-amber-300'
+                                  : 'text-slate-300'
+                              }
+                            >
+                              {event.payload.fallback_used === true ? 'Used' : 'Not used'}
+                            </span>
+                          </div>
+                          <p className="text-slate-500 sm:col-span-5">{event.message}</p>
+                        </div>
+                      ))}
+                  </div>
+                ) : (
+                  <p className="rounded-lg border border-slate-800 bg-[#090b10] px-3 py-2.5 text-[11px] text-slate-500">
+                    No LLM request telemetry recorded for this run.
+                  </p>
+                )}
+              </div>
+
               {/* Step Attempts Breakdown */}
               <div>
                 <h4 className="mb-2.5 text-xs font-semibold uppercase tracking-wider text-slate-400">

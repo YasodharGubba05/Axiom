@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+import time
+from collections.abc import Callable
+from typing import Any, TypeVar
 
-from openai import OpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, InternalServerError, OpenAI, RateLimitError
 
 from ..config import Settings
 from ..data.mock_data import MOCK_CUSTOMERS
@@ -22,6 +24,8 @@ from .prompts import (
     TOOL_CALL_SYSTEM_PROMPT,
 )
 
+T = TypeVar("T")
+
 
 class AgentLLMClient:
     """Provides structured planning, tool-call argument resolution, and grounded final synthesis.
@@ -34,11 +38,25 @@ class AgentLLMClient:
         self.settings = settings
         self.registry = registry
         self._client: OpenAI | None = None
+        self._secondary_client: OpenAI | None = None
         if settings.use_live_llm:
             self._client = OpenAI(
                 api_key=settings.openai_api_key,
                 base_url=settings.openai_base_url,
+                timeout=settings.llm_timeout_seconds,
+                max_retries=0,
             )
+            if settings.secondary_llm_api_key and settings.secondary_llm_base_url:
+                self._secondary_client = OpenAI(
+                    api_key=settings.secondary_llm_api_key,
+                    base_url=settings.secondary_llm_base_url,
+                    timeout=settings.llm_timeout_seconds,
+                    max_retries=0,
+                )
+
+    @property
+    def local_model_name(self) -> str:
+        return "agentops-local-deterministic-v1"
 
     @property
     def mode(self) -> LLMMode:
@@ -46,51 +64,221 @@ class AgentLLMClient:
 
     @property
     def model_name(self) -> str:
-        return self.settings.llm_model if self._client is not None else "agentops-local-deterministic-v1"
+        return self.settings.llm_model if self._client is not None else self.local_model_name
 
-    def create_plan(self, task: str) -> ExecutionPlan:
-        if self._client is not None:
-            try:
-                return self._plan_with_openai(task)
-            except Exception:
-                # Fall back gracefully if external API fails (e.g. invalid key / network outage)
-                return self._plan_locally(task)
-        return self._plan_locally(task)
+    def create_plan(
+        self,
+        task: str,
+        on_request: Callable[[dict[str, Any]], None] | None = None,
+    ) -> ExecutionPlan:
+        return self._run_request(
+            "planning",
+            lambda: self._plan_with_openai(task),
+            (
+                lambda: self._plan_with_openai(
+                    task,
+                    self._secondary_client,
+                    self.settings.secondary_llm_model or self.settings.llm_model,
+                )
+                if self._secondary_client is not None
+                else None
+            ),
+            lambda: self._plan_locally(task),
+            on_request,
+        )
 
     def resolve_step_args(
         self,
         task: str,
         step: StepRecord,
         prior_steps: list[StepRecord],
+        on_request: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        if self._client is not None:
-            try:
-                return self._resolve_args_with_openai(task, step, prior_steps)
-            except Exception:
-                return self._resolve_args_locally(task, step, prior_steps)
-        return self._resolve_args_locally(task, step, prior_steps)
+        return self._run_request(
+            "tool_argument_resolution",
+            lambda: self._resolve_args_with_openai(task, step, prior_steps),
+            (
+                lambda: self._resolve_args_with_openai(
+                    task,
+                    step,
+                    prior_steps,
+                    self._secondary_client,
+                    self.settings.secondary_llm_model or self.settings.llm_model,
+                )
+                if self._secondary_client is not None
+                else None
+            ),
+            lambda: self._resolve_args_locally(task, step, prior_steps),
+            on_request,
+        )
 
     def synthesize_result(
         self,
         task: str,
         steps: list[StepRecord],
         run_error: str | None = None,
+        on_request: Callable[[dict[str, Any]], None] | None = None,
     ) -> FinalResult:
-        if self._client is not None:
+        return self._run_request(
+            "result_synthesis",
+            lambda: self._synthesize_with_openai(task, steps, run_error),
+            (
+                lambda: self._synthesize_with_openai(
+                    task,
+                    steps,
+                    run_error,
+                    self._secondary_client,
+                    self.settings.secondary_llm_model or self.settings.llm_model,
+                )
+                if self._secondary_client is not None
+                else None
+            ),
+            lambda: self._synthesize_locally(task, steps, run_error),
+            on_request,
+        )
+
+    def _run_request(
+        self,
+        operation: str,
+        primary_call: Callable[[], T],
+        secondary_call: Callable[[], T | None],
+        local_call: Callable[[], T],
+        on_request: Callable[[dict[str, Any]], None] | None,
+    ) -> T:
+        started = time.perf_counter()
+        attempts: list[dict[str, Any]] = []
+        fallback_used = False
+
+        def finish(result: T | None, provider: str, model: str, status: str, error: Exception | None = None) -> T:
+            telemetry: dict[str, Any] = {
+                "operation": operation,
+                "provider": provider,
+                "model": model,
+                "status": status,
+                "latency_ms": max(1, int((time.perf_counter() - started) * 1000)),
+                "fallback_used": fallback_used,
+                "attempts": attempts,
+            }
+            if error is not None:
+                telemetry["error_type"] = type(error).__name__
+            if on_request is not None:
+                on_request(telemetry)
+            if error is not None:
+                raise error
+            assert result is not None
+            return result
+
+        if self._client is None:
+            local_started = time.perf_counter()
             try:
-                return self._synthesize_with_openai(task, steps, run_error)
-            except Exception:
-                return self._synthesize_locally(task, steps, run_error)
-        return self._synthesize_locally(task, steps, run_error)
+                result = local_call()
+            except Exception as exc:
+                return finish(None, "Local deterministic", self.local_model_name, "failed", exc)
+            attempts.append(
+                {
+                    "provider": "Local deterministic",
+                    "model": self.local_model_name,
+                    "status": "success",
+                    "latency_ms": max(1, int((time.perf_counter() - local_started) * 1000)),
+                }
+            )
+            return finish(result, "Local deterministic", self.local_model_name, "success")
+
+        primary_started = time.perf_counter()
+        try:
+            result = primary_call()
+        except Exception as primary_error:
+            attempts.append(
+                {
+                    "provider": self.settings.openai_provider,
+                    "model": self.settings.llm_model,
+                    "status": "error",
+                    "error_type": type(primary_error).__name__,
+                    "latency_ms": max(1, int((time.perf_counter() - primary_started) * 1000)),
+                }
+            )
+            if self._secondary_client is not None and self._is_transient_error(primary_error):
+                secondary_started = time.perf_counter()
+                try:
+                    result = secondary_call()
+                except Exception as secondary_error:
+                    attempts.append(
+                        {
+                            "provider": self.settings.secondary_llm_provider,
+                            "model": self.settings.secondary_llm_model or self.settings.llm_model,
+                            "status": "error",
+                            "error_type": type(secondary_error).__name__,
+                            "latency_ms": max(1, int((time.perf_counter() - secondary_started) * 1000)),
+                        }
+                    )
+                else:
+                    if result is not None:
+                        fallback_used = True
+                        attempts.append(
+                            {
+                                "provider": self.settings.secondary_llm_provider,
+                                "model": self.settings.secondary_llm_model or self.settings.llm_model,
+                                "status": "success",
+                                "latency_ms": max(1, int((time.perf_counter() - secondary_started) * 1000)),
+                            }
+                        )
+                        return finish(
+                            result,
+                            self.settings.secondary_llm_provider,
+                            self.settings.secondary_llm_model or self.settings.llm_model,
+                            "success",
+                        )
+
+            try:
+                local_started = time.perf_counter()
+                result = local_call()
+            except Exception as local_error:
+                return finish(None, "Local deterministic", self.local_model_name, "failed", local_error)
+            attempts.append(
+                {
+                    "provider": "Local deterministic",
+                    "model": self.local_model_name,
+                    "status": "success",
+                    "latency_ms": max(1, int((time.perf_counter() - local_started) * 1000)),
+                }
+            )
+            return finish(result, "Local deterministic", self.local_model_name, "local_fallback")
+
+        attempts.append(
+            {
+                "provider": self.settings.openai_provider,
+                "model": self.settings.llm_model,
+                "status": "success",
+                "latency_ms": max(1, int((time.perf_counter() - primary_started) * 1000)),
+            }
+        )
+        return finish(result, self.settings.openai_provider, self.settings.llm_model, "success")
+
+    @staticmethod
+    def _is_transient_error(error: Exception) -> bool:
+        if isinstance(
+            error,
+            (TimeoutError, ConnectionError, APITimeoutError, APIConnectionError, RateLimitError, InternalServerError),
+        ):
+            return True
+        return isinstance(error, APIStatusError) and (
+            error.status_code in {408, 409, 425, 429} or error.status_code >= 500
+        )
 
     # ------------------------------------------------------------------
     # Live OpenAI implementations (Structured Outputs & Tool Calling)
     # ------------------------------------------------------------------
 
-    def _plan_with_openai(self, task: str) -> ExecutionPlan:
-        assert self._client is not None
-        completion = self._client.beta.chat.completions.parse(
-            model=self.settings.llm_model,
+    def _plan_with_openai(
+        self,
+        task: str,
+        client: OpenAI | None = None,
+        model: str | None = None,
+    ) -> ExecutionPlan:
+        client = client or self._client
+        assert client is not None
+        completion = client.beta.chat.completions.parse(
+            model=model or self.settings.llm_model,
             temperature=0.1,
             messages=[
                 {"role": "system", "content": PLANNING_SYSTEM_PROMPT},
@@ -122,8 +310,11 @@ class AgentLLMClient:
         task: str,
         step: StepRecord,
         prior_steps: list[StepRecord],
+        client: OpenAI | None = None,
+        model: str | None = None,
     ) -> dict[str, Any]:
-        assert self._client is not None
+        client = client or self._client
+        assert client is not None
         prior_context = [
             {
                 "step_number": s.step_number,
@@ -148,8 +339,8 @@ class AgentLLMClient:
             },
             indent=2,
         )
-        response = self._client.chat.completions.create(
-            model=self.settings.llm_model,
+        response = client.chat.completions.create(
+            model=model or self.settings.llm_model,
             temperature=0.0,
             messages=[
                 {"role": "system", "content": TOOL_CALL_SYSTEM_PROMPT},
@@ -170,8 +361,11 @@ class AgentLLMClient:
         task: str,
         steps: list[StepRecord],
         run_error: str | None,
+        client: OpenAI | None = None,
+        model: str | None = None,
     ) -> FinalResult:
-        assert self._client is not None
+        client = client or self._client
+        assert client is not None
         step_snapshot = [
             {
                 "step_number": s.step_number,
@@ -185,8 +379,8 @@ class AgentLLMClient:
             }
             for s in steps
         ]
-        completion = self._client.beta.chat.completions.parse(
-            model=self.settings.llm_model,
+        completion = client.beta.chat.completions.parse(
+            model=model or self.settings.llm_model,
             temperature=0.1,
             messages=[
                 {"role": "system", "content": SYNTHESIS_SYSTEM_PROMPT},

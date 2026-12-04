@@ -5,6 +5,7 @@ import json
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from collections import defaultdict
 from typing import Any
 
@@ -83,7 +84,7 @@ class WorkflowOrchestrator:
         self._record_event(run_id, "run_created", "Workflow run initialized.", {"task": run.task})
 
         try:
-            plan = self.llm.create_plan(run.task)
+            plan = self.llm.create_plan(run.task, on_request=self._llm_request_observer(run_id))
         except Exception as exc:
             err_msg = f"Failed to generate execution plan: {exc}"
             self.db.update_run(run_id, status="failed", error=err_msg, completed_at=utc_now_iso())
@@ -140,7 +141,12 @@ class WorkflowOrchestrator:
                 if step.status == "pending":
                     step.status = "skipped"
                     self.db.update_step(step)
-            final_result = self.llm.synthesize_result(run.task, run.steps, run_error=reason)
+            final_result = self.llm.synthesize_result(
+                run.task,
+                run.steps,
+                run_error=reason,
+                on_request=self._llm_request_observer(run_id),
+            )
             self.db.update_run(
                 run_id,
                 status="cancelled",
@@ -207,7 +213,12 @@ class WorkflowOrchestrator:
                         self.db.update_step(rem)
                 latest_run = self.db.get_run(run_id)
                 assert latest_run is not None
-                final_result = self.llm.synthesize_result(latest_run.task, latest_run.steps, run_error=reason)
+                final_result = self.llm.synthesize_result(
+                    latest_run.task,
+                    latest_run.steps,
+                    run_error=reason,
+                    on_request=self._llm_request_observer(run_id),
+                )
                 self.db.update_run(
                     run_id,
                     status="failed",
@@ -268,7 +279,12 @@ class WorkflowOrchestrator:
             # Resolve arguments right before execution unless already human-approved with final args
             if step.approval_status != "approved":
                 prior_steps = run.steps[:idx]
-                resolved_args = self.llm.resolve_step_args(run.task, step, prior_steps)
+                resolved_args = self.llm.resolve_step_args(
+                    run.task,
+                    step,
+                    prior_steps,
+                    on_request=self._llm_request_observer(run_id),
+                )
                 step.input_args = resolved_args
                 self.db.update_step(step)
 
@@ -300,7 +316,12 @@ class WorkflowOrchestrator:
                 self._record_event(run_id, "workflow_halted", halt_msg, {"step_id": step.id})
                 refreshed = self.db.get_run(run_id)
                 assert refreshed is not None
-                final_result = self.llm.synthesize_result(refreshed.task, refreshed.steps, run_error=halt_msg)
+                final_result = self.llm.synthesize_result(
+                    refreshed.task,
+                    refreshed.steps,
+                    run_error=halt_msg,
+                    on_request=self._llm_request_observer(run_id),
+                )
                 self.db.update_run(
                     run_id,
                     status="failed",
@@ -323,7 +344,12 @@ class WorkflowOrchestrator:
             "One or more non-critical steps failed." if any_failed and final_status == "completed" else None
         )
 
-        final_result = self.llm.synthesize_result(refreshed.task, refreshed.steps, run_error=run_error)
+        final_result = self.llm.synthesize_result(
+            refreshed.task,
+            refreshed.steps,
+            run_error=run_error,
+            on_request=self._llm_request_observer(run_id),
+        )
         self.db.update_run(
             run_id,
             status=final_status,
@@ -499,6 +525,22 @@ class WorkflowOrchestrator:
         payload: dict[str, Any] | None = None,
     ) -> None:
         self.db.add_event(run_id, event_type, message, payload)
+
+    def _llm_request_observer(self, run_id: str) -> Callable[[dict[str, Any]], None]:
+        def record(telemetry: dict[str, Any]) -> None:
+            fallback = " with secondary fallback" if telemetry["fallback_used"] else ""
+            self._record_event(
+                run_id,
+                "llm_request",
+                (
+                    f"{telemetry['operation']} via {telemetry['provider']} "
+                    f"({telemetry['model']}) finished {telemetry['status']} "
+                    f"in {telemetry['latency_ms']}ms{fallback}."
+                ),
+                telemetry,
+            )
+
+        return record
 
     def _publish_snapshot(self, run: RunRecord, event_name: str) -> None:
         self.event_bus.publish(run.id, event_name, run.model_dump())
